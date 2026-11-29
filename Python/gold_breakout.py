@@ -11,6 +11,14 @@ so the council (hide_foreign) never resizes or closes it, and this runner closes
 Demo accounts only. The main loop checks every ~20 s, so the entry is a market order shortly after the break
 (TradingView fills a stop order exactly at the level); a break that is already more than `max_chase_pct`
 past the level when first seen is skipped rather than chased.
+
+Paper trades: when the day's break is skipped (the minimum lot risks too much, the break was too far to chase,
+or the risk engine halted new trades), the same trade is followed on paper instead, entered at the price the
+bot saw, with the same 1% stop and 20:00 close. Paper trades never send an order. Their results, in R (1R = the 1% stop),
+priced buy-at-ask / sell-at-bid so the spread is included, go to the event log ("paper_open" / "paper_close") and to the running total in
+<name>_paper.json, so the strategy builds a track record even on an account too small to trade it.
+The stop is checked against the M5 bars' high/low since entry as well as the tick, so a wick through the stop
+between loop steps still counts as stopped (no optimistic fills).
 """
 from __future__ import annotations
 
@@ -35,6 +43,7 @@ class GoldBreakout:
         name = account_log("gold_breakout")      # per broker account: demo and live keep separate books
         self.state_path = os.path.join(log_dir, f"{name}_state.json")
         self.events_path = os.path.join(log_dir, f"{name}.jsonl")
+        self.paper_path = os.path.join(log_dir, f"{name}_paper.json")
         self.state = self._load()
 
     # ------------------------------------------------------------------ persistence
@@ -44,6 +53,13 @@ class GoldBreakout:
                 return json.load(f)
         except Exception:
             return {}
+
+    def paper_totals(self) -> dict:
+        try:
+            with open(self.paper_path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {"trades": 0, "wins": 0, "total_r": 0.0, "since": None}
 
     def _save(self) -> None:
         tmp = self.state_path + ".tmp"
@@ -99,12 +115,23 @@ class GoldBreakout:
         if self.state.get("day") != day:
             if self.state.get("ticket") and not self.state.get("closed"):
                 self._close(mt5, "carried over from yesterday")   # should not happen: closed at close_hour
+            if self.state.get("paper") and not self.state["paper"].get("closed"):
+                self._paper_close(mt5, "carried over from yesterday", last_bar=True)
             self.state = {"day": day}
             self._save()
         st = self.state
         if bn.weekday() >= 5 or bn.hour < int(self.cfg["range_end_hour"]):
             return
         sym = self.cfg["symbol"]
+
+        # a paper trade (the day's break was skipped): watch its stop and close it at close_hour
+        pp = st.get("paper")
+        if pp and not pp.get("closed"):
+            if bn.hour >= int(self.cfg["close_hour"]):
+                self._paper_close(mt5, f"{self.cfg['close_hour']}:00 session close")
+            else:
+                self._paper_check_stop(mt5)
+            return
 
         # an open trade: watch for the stop (broker side) and close at close_hour
         if st.get("ticket") and not st.get("closed"):
@@ -144,11 +171,13 @@ class GoldBreakout:
             st["done"] = f"break seen {abs(px - level) / level * 100:.2f}% past the level: not chased"
             self._save()
             self._event("skip", reason=st["done"], price=px, level=level)
+            self._paper_open(side, px, tick, now)
             return
         if not can_open:
             st["done"] = "risk engine halted new trades"
             self._save()
             self._event("skip", reason=st["done"])
+            self._paper_open(side, px, tick, now)
             return
         stop = px * (1 - side * float(self.cfg["stop_pct"]) / 100.0)
         sz = self.size(mt5, px, stop)
@@ -156,9 +185,82 @@ class GoldBreakout:
             st["done"] = "minimum lot would risk more than allowed"
             self._save()
             self._event("skip", reason=st["done"], price=px, stop=stop)
+            self._paper_open(side, px, tick, now)
             return
         lots, risk_pct = sz
         self._open(mt5, side, px, stop, lots, risk_pct)
+
+    # ------------------------------------------------------------------ paper trades (no orders)
+    def _paper_open(self, side, px, tick, now):
+        stop = px * (1 - side * float(self.cfg["stop_pct"]) / 100.0)
+        spread = max(0.0, float(tick.ask) - float(tick.bid))
+        self.state["paper"] = {"side": side, "entry": px, "stop": stop, "opened": now if now is not None else time.time(),
+                               "spread_in": spread, "why": self.state.get("done")}
+        self._save()
+        self._event("paper_open", side="BUY" if side > 0 else "SELL", price=px, stop=round(stop, 3),
+                    why=self.state.get("done"))
+
+    def _paper_check_stop(self, mt5):
+        pp = self.state["paper"]
+        side, stop = int(pp["side"]), float(pp["stop"])
+        tick = mt5.symbol_info_tick(self.cfg["symbol"])
+        hit = False
+        if tick is not None:
+            hit = (float(tick.bid) <= stop) if side > 0 else (float(tick.ask) >= stop)
+        rates = mt5.copy_rates_from_pos(self.cfg["symbol"], mt5.TIMEFRAME_M5, 0, 300) or []
+        start = float(pp["opened"]) - 300                 # the bar the entry happened in counts too
+        for r in rates:
+            if float(r["time"]) < start:
+                continue
+            # bars are bid prices: a sell is stopped when the ask (bid + spread) reaches the stop
+            if (side > 0 and float(r["low"]) <= stop) or \
+                    (side < 0 and float(r["high"]) + float(pp.get("spread_in") or 0.0) >= stop):
+                hit = True
+                break
+        if hit:
+            self._paper_finish(stop, "stop", spread_out=0.0)
+
+    def _paper_close(self, mt5, why: str, last_bar: bool = False):
+        pp = self.state["paper"]
+        side = int(pp["side"])
+        self._paper_check_stop(mt5)                       # a stop between steps wins over the session close
+        if pp.get("closed"):
+            return
+        px, spread = None, 0.0
+        tick = None if last_bar else mt5.symbol_info_tick(self.cfg["symbol"])
+        if tick is not None:
+            px = float(tick.bid) if side > 0 else float(tick.ask)
+            spread = max(0.0, float(tick.ask) - float(tick.bid))
+        else:
+            rates = mt5.copy_rates_from_pos(self.cfg["symbol"], mt5.TIMEFRAME_M5, 0, 300) or []
+            px = float(rates[-1]["close"]) if len(rates) else float(pp["entry"])
+        self._paper_finish(px, why, spread_out=spread)
+
+    def _paper_finish(self, exit_px: float, why: str, spread_out: float):
+        pp = self.state["paper"]
+        side, entry, stop = int(pp["side"]), float(pp["entry"]), float(pp["stop"])
+        risk = abs(entry - stop)
+        # entry is the ask for a buy (bid for a sell) and the exit the bid (ask for a sell), and the stop is
+        # checked on that same side, so the spread is already in the price difference
+        r = side * (exit_px - entry) / risk if risk > 0 else 0.0
+        pp.update({"closed": why, "exit": exit_px, "r": round(r, 3)})
+        tot = self.paper_totals()
+        tot["trades"] += 1
+        tot["wins"] += r > 0
+        tot["total_r"] = round(tot["total_r"] + r, 3)
+        tot["since"] = tot.get("since") or self.state.get("day")
+        tot["last"] = {"day": self.state.get("day"), "side": "BUY" if side > 0 else "SELL", "r": round(r, 3),
+                       "exit": why}
+        try:
+            tmp = self.paper_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(tot, f)
+            os.replace(tmp, self.paper_path)
+        except OSError:
+            pass
+        self._save()
+        self._event("paper_close", reason=why, side="BUY" if side > 0 else "SELL", entry=entry,
+                    exit=round(exit_px, 3), r=round(r, 3), paper_total_r=tot["total_r"], paper_trades=tot["trades"])
 
     def _open(self, mt5, side, px, stop, lots, risk_pct):
         sym, st = self.cfg["symbol"], self.state
@@ -188,4 +290,4 @@ class GoldBreakout:
                     profit=round(float(getattr(pos, "profit", 0.0) or 0.0), 2))
 
     def status(self) -> dict:
-        return {"enabled": self.enabled, **self.state}
+        return {"enabled": self.enabled, **self.state, "paper_totals": self.paper_totals()}
