@@ -106,6 +106,14 @@ trading:
       conf_max: 0.75
       sit_out_min_trades: 3        # and sit him out only on markets with >= 3 closed trades and a net loss
       sit_out_max: 3
+    timeframe: null                # "H4": Jev decides once per H4 bar from H4 + daily votes, stops in H4 ATR
+    options_h4: {tight: [1.0, 1.6], normal: [1.5, 2.4], wide: [2.25, 3.6]}
+    swing_hours: 72
+  swing_council:                   # proven H4 / daily voters trade their own positions (Python/swing.py, tools/swing_backtest.py)
+    enabled: false
+    symbols: [XAUUSDm, XAGUSDm]
+    risk_pct: 1
+    min_lot_max_risk_pct: 1
   entry_window:                    # no new Gemma / Jev / meta-brain trades around news and London / New York opens
     enabled: true                  # (Python/entry_window.py, user 2026-11-24)
     high_before_min: 30

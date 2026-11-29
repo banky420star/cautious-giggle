@@ -10,7 +10,7 @@ import os
 DONE = (10008, 10009)
 
 # Event logs (logs/<name>.jsonl) of the stand-alone strategies; their "open" rows carry the ticket.
-STRATEGY_LOGS = ("gold_breakout", "meta_trader", "gemma_trader", "qwen_trader", "jev_trader")
+STRATEGY_LOGS = ("gold_breakout", "meta_trader", "gemma_trader", "qwen_trader", "jev_trader", "swing_council")
 
 
 def account_id() -> str:

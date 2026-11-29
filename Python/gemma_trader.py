@@ -373,6 +373,8 @@ class GemmaTrader(AtrTrader):
                 self._save()
                 continue
             extra = {"stops": d["stops"], "option": d.get("option")} if d.get("stops") else {}
+            if getattr(self, "swing_tf", None) and extra:
+                extra.update(atr_tf=self.swing_tf, max_hours=float(self.cfg["swing_hours"]))
             if d.get("saw"):
                 extra["saw"] = d["saw"]          # what Jev read when he traded: his coach reviews it after the close
             self.open(mt5, sym, side, confidence=d["confidence"], why=d["reason"][:200], **extra)
@@ -427,7 +429,11 @@ class JevTrader(GemmaTrader):
                 # user 2026-11-29: Jev runs through every option before he trades: each side with a tight, normal or wide
                 # stop (in M5 ATR; "normal" = `stops`), or hold. The trade uses the stop of the option he picks.
                 "options": {"tight": [2.5, 4.0], "normal": None, "wide": [6.0, 9.6]},
-                "coach_file": "jev_coach.json"}   # Gemma's review of Jev's trades (Python/jev_coach.py)
+                "coach_file": "jev_coach.json",   # Gemma's review of Jev's trades (Python/jev_coach.py)
+                # user 2026-11-29 (trim to what has evidence): timeframe "H4" = Jev decides once per H4 bar from the
+                # H4 + daily votes (Python/swing.brief), stops in H4 ATR (`options_h4`), trades held up to `swing_hours`
+                "timeframe": None, "options_h4": {"tight": [1.0, 1.6], "normal": [1.5, 2.4], "wide": [2.25, 3.6]},
+                "swing_hours": 72}
     OWN_WORKER = True
 
     QUESTION = {"decision": {
@@ -459,11 +465,24 @@ class JevTrader(GemmaTrader):
         self._coach_mtime = None
         self.coach: dict = {}
 
+    @property
+    def swing_tf(self) -> str | None:
+        tf = self.cfg.get("timeframe")
+        return str(tf) if tf in ("H4",) else None
+
+    def slot(self, bar_stamp: str, now: float | None = None) -> str:
+        """Swing mode: one decision per H4 bar (whatever every_min says)."""
+        if self.swing_tf:
+            now = time.time() if now is None else now
+            return f"H4:{int(now // 14400)}"
+        return super().slot(bar_stamp, now)
+
     # ------------------------------------------------------------------ the options Jev runs through
     def profiles(self, symbol: str) -> dict:
-        """{profile: (stop, target)} in M5 ATR; "normal" is this market's usual `stops`."""
+        """{profile: (stop, target)} in M5 ATR (H4 ATR in swing mode); "normal" is this market's usual `stops`."""
         out = {}
-        for name, st in (self.cfg.get("options") or {"normal": None}).items():
+        opts = self.cfg.get("options_h4") if self.swing_tf else self.cfg.get("options")
+        for name, st in (opts or {"normal": None}).items():
             out[name] = tuple(float(x) for x in st) if st else self.stops_for(symbol)
         return out
 
@@ -482,6 +501,10 @@ class JevTrader(GemmaTrader):
         q["decision"]["criteria"] = crit
         q["decision"]["instructions"]["question"] = ("Run through every option for `asset` now (buy or sell, each with a "
                                                      "tight, normal or wide stop, or stand aside) and pick the best one.")
+        if self.swing_tf:
+            q["decision"]["instructions"]["question"] += (f" This is a swing trade on {self.swing_tf} bars: it is held up "
+                                                          f"to {float(self.cfg['swing_hours']):g} hours and the stops are in "
+                                                          f"{self.swing_tf} ATR.")
         q["decision"]["instructions"]["inputs"] += (" `coach` holds your coach's review of your recent trades: the "
                                                      "mistakes you made and what to do differently. Take it seriously.")
         return q
@@ -579,14 +602,15 @@ class JevTrader(GemmaTrader):
         if time.time() < self._down_until and self._ask is None:
             raise RuntimeError("Jev unreachable, cooling down")
         a = smc.analyze(m15) if m15 is not None else None
-        sl, tp = self.stops_for(symbol)
-        atr = float(atr_m5) if atr_m5 else (float((a or {}).get("atr") or 0.0) / 3 ** 0.5)
+        prof = self.profiles(symbol)
+        sl, tp = prof.get("normal") or self.stops_for(symbol)
+        atr = float(atr_m5) if atr_m5 else (float((a or {}).get("atr") or 0.0) / 3 ** 0.5)   # H4 ATR in swing mode
         cost = mb.SPREAD_BPS.get(mb.base(symbol), 1.0) / 1e4 * (a["price"] if a else 1.0) / (atr or 1e9) / sl
         asset = ASSETS.get(symbol, symbol)
-        prof = self.profiles(symbol)
         self.refresh_coach()
+        unit = f"{self.swing_tf} ATR" if self.swing_tf else "ATR"
         state = {"asset": asset, "stops": "options: " + "; ".join(
-                     f"{n} stop {p[0]:g} ATR, target {p[1]:g} ATR (cost {cost * sl / p[0]:.3f} of the stop)" for n, p in prof.items()),
+                     f"{n} stop {p[0]:g} {unit}, target {p[1]:g} {unit} (cost {cost * sl / p[0]:.3f} of the stop)" for n, p in prof.items()),
                  "cost": round(cost, 3), "risk_per_trade": f"{float(self.cfg['risk_pct']):g}%",
                  "council": brief, "smc": smc.describe(a, asset) if a else "not available", "desk": desk or "not available",
                  "coach": self.coach_note(symbol)}

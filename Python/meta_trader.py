@@ -104,7 +104,8 @@ class AtrTrader:
                 del self.state["open"][k]
                 self._save()
                 continue
-            if now - float(pos["opened"]) >= HORIZON * 300 and self._close_key(mt5, sym, k, "8 h time limit"):
+            hrs = float(pos.get("max_hours") or HORIZON * 300 / 3600)   # a swing trade carries its own limit
+            if now - float(pos["opened"]) >= hrs * 3600 and self._close_key(mt5, sym, k, f"{hrs:g} h time limit"):
                 continue
             n += 1
         return n
@@ -130,7 +131,8 @@ class AtrTrader:
             self._event("skip", symbol=sym, reason=crowd)
             self._save()
             return
-        rates = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_M5, 1, 200)
+        atr_tf = why.pop("atr_tf", None)    # stops in ATR of this timeframe (swing trades: "H4" / "D1"), default M5
+        rates = mt5.copy_rates_from_pos(sym, getattr(mt5, f"TIMEFRAME_{atr_tf}") if atr_tf else mt5.TIMEFRAME_M5, 1, 200)
         tick = mt5.symbol_info_tick(sym)
         if rates is None or len(rates) < 50 or tick is None:
             self._event("skip", symbol=sym, reason="no prices")

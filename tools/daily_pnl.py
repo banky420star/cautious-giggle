@@ -26,7 +26,7 @@ sys.path.insert(0, ROOT)
 LOGS = os.path.join(ROOT, "logs")
 OUT = os.path.join(LOGS, "daily_pnl.csv")
 BOTS = {"gold_breakout": "Gold breakout", "meta_trader": "Meta-brain", "gemma_trader": "Gemma",
-        "qwen_trader": "Qwen", "jev_trader": "Jev"}
+        "qwen_trader": "Qwen", "jev_trader": "Jev", "swing_council": "Swing council"}
 
 
 def day_bounds(day: dt.date) -> tuple[dt.datetime, dt.datetime]:

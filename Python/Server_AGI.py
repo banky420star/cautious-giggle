@@ -1140,6 +1140,16 @@ def main(live=False):
                 logger.warning(f"{_key} runs on demo rules only (same_on_live is off): not started on this account")
         except Exception as exc:
             logger.warning(f"{_key} unavailable: {exc}")
+    # Swing council (user 2026-11-29, trim to what has evidence): proven H4 / daily voters trade their own positions
+    swing_tr = None
+    try:
+        _sc = ((cfg.get("trading") or {}).get("swing_council") or {})
+        if bool(_sc.get("enabled")) and demo_exploration.demo_rules_apply(mt5, cfg):
+            from Python.swing import SwingCouncil
+            swing_tr = SwingCouncil(_sc, LOG_DIR, logger)
+            logger.info(f"swing council ON: {', '.join(_sc.get('symbols') or [])}, risk {swing_tr.cfg['risk_pct']}%")
+    except Exception as exc:
+        logger.warning(f"swing council unavailable: {exc}")
     # Gemma coaches Jev (user 2026-11-29): reviews his closed trades, writes lessons and bounded setting changes
     jev_coach = None
     try:
@@ -1151,6 +1161,7 @@ def main(live=False):
             logger.info(f"Jev coach ON: {jev_coach.cfg['model']} reviews Jev's trades every {jev_coach.cfg['every_min']:g} min")
     except Exception as exc:
         logger.warning(f"Jev coach unavailable: {exc}")
+    _swing_at = [0.0]
     # Hard no-new-trade windows (news releases, London / New York opens) for the stand-alone traders (2026-11-24)
     from Python.entry_window import EntryWindow
     entry_win = EntryWindow(((cfg.get("trading") or {}).get("entry_window") or {}), LOG_DIR)
@@ -1333,6 +1344,13 @@ def main(live=False):
                 logger.warning(f"{gemma_tr.NAME} step failed: {exc}")
         if jev_coach is not None:
             jev_coach.tick(now)
+        if swing_tr is not None and now - _swing_at[0] >= 60:     # H4 / daily bars: once a minute is plenty
+            _swing_at[0] = now
+            try:
+                swing_tr.step(mt5, list(swing_tr.cfg.get("symbols") or []), can_open=not getattr(risk, "halt", False),
+                              block=entry_win.reason)
+            except Exception as exc:
+                logger.warning(f"swing council step failed: {exc}")
         if stop_mgr is not None and now - _stops_at[0] >= 10:   # lock in profit on every bot trade (all traders)
             _stops_at[0] = now
             try:
@@ -1575,9 +1593,19 @@ def main(live=False):
                         if _slot and gemma_tr.wants(symbol, _slot):
                             from Python.indicator_council import _atr as _gatr
                             _atr5 = float(_gatr(df[["open", "high", "low", "close"]].astype(float)).iloc[-1])
-                            gemma_tr.submit(symbol, _slot,
-                                            council_brief(council_meta, decision, ext_voters, symbol), _m15g,
-                                            desk=gemma_tr.desk_context(mt5, symbol, _m15g, _atr5), atr_m5=_atr5)
+                            _desk = gemma_tr.desk_context(mt5, symbol, _m15g, _atr5)
+                            if getattr(gemma_tr, "swing_tf", None):   # Jev on H4: H4 + daily votes, H4 ATR
+                                from Python import swing as _sw
+                                _h4, _d1 = _sw.bars(mt5, symbol, "H4"), _sw.bars(mt5, symbol, "D1")
+                                if _h4 is not None:
+                                    _h4f = _h4.reset_index().rename(columns={"index": "time"})
+                                    _h4f.columns = ["time", "open", "high", "low", "close"]
+                                    gemma_tr.submit(symbol, _slot, _sw.brief(_h4, _d1), _h4f, desk=_desk,
+                                                    atr_m5=float(_gatr(_h4).iloc[-1]))
+                            else:
+                                gemma_tr.submit(symbol, _slot,
+                                                council_brief(council_meta, decision, ext_voters, symbol), _m15g,
+                                                desk=_desk, atr_m5=_atr5)
                     except Exception as e:
                         logger.warning(f"{gemma_tr.NAME} submit failed for {symbol}: {e}")
                 explore_scale = _exploration_scale(symbol)
