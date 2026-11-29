@@ -72,8 +72,12 @@ final class Project {
     }
 
     /// Runs one of the project's own scripts (scripts/mac/...) in a login shell; returns its output.
+    /// The script runs in a session of its own (setsid), so the bot it starts keeps running when this app quits,
+    /// crashes or is force-quit (2026-11-29: a bot started from the app stopped when the app closed).
     func script(_ rel: String) -> String {
-        Project.run("/bin/zsh", ["-l", path(rel)], cwd: root.path)
+        let py = FileManager.default.isExecutableFile(atPath: path(".venv/bin/python")) ? path(".venv/bin/python") : "/usr/bin/python3"
+        return Project.run(py, ["-c", "import os,sys; os.setsid(); os.execvp('/bin/zsh', ['/bin/zsh', '-l', sys.argv[1]])",
+                                path(rel)], cwd: root.path)
     }
 }
 

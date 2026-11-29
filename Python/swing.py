@@ -64,19 +64,28 @@ def signal(v: pd.DataFrame, tf: str, i: int = -1, rules=None) -> tuple[int, str 
     return side, name
 
 
-def brief(h4: pd.DataFrame | None, d1: pd.DataFrame | None) -> str:
-    """The council brief Jev reads in swing mode: H4 and D1 votes, with the proven rules marked."""
+def brief(h4: pd.DataFrame | None, d1: pd.DataFrame | None, symbol: str = "") -> str:
+    """The council brief Jev reads in swing mode: H4 and D1 votes, with the proven rules marked, and (with a symbol)
+    the edge-map setups switched on now with their weights (Python/edge_models.py)."""
     from Python.gemma_trader import council_brief
-    votes = {}
+    votes, by_tf = {}, {}
     for tf, df in (("H4", h4), ("D1", d1)):
         if df is not None and len(df) >= 60:
-            for k, x in all_votes(df).iloc[-1].items():
-                votes[f"{k}@{tf}"] = float(x)
+            by_tf[tf] = {k: float(x) for k, x in all_votes(df).iloc[-1].items()}
+            for k, x in by_tf[tf].items():
+                votes[f"{k}@{tf}"] = x
     meta = {**ic.council_vote(votes, {}), "votes": votes, "assess": {}}
     proven = ", ".join(f"{n}@{t} {votes.get(f'{n}@{t}', 0.0):+.2f}" for n, t in RULES)
-    return ("All readings are on H4 and daily bars (the trade lasts up to 3 days).\n" + council_brief(meta, None)
+    text = ("All readings are on H4 and daily bars (the trade lasts up to 3 days).\n" + council_brief(meta, None)
             + f"\nIn backtests with costs these H4 / daily voters made money on gold and silver but lost on currency "
               f"pairs they were not picked on, so weigh them most on metals: {proven}.")
+    if symbol and by_tf:
+        from Python import edge_models
+        now = (h4.index[-1] + pd.Timedelta(hours=4)) if h4 is not None and len(h4) else None   # when the bar closed
+        extra = edge_models.brief_lines(symbol, by_tf, now)
+        if extra:
+            text += "\n" + extra
+    return text
 
 
 # --------------------------------------------------------------------------- live trader

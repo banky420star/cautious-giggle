@@ -105,7 +105,7 @@ def main() -> int:
         desk = (f"Historical replay, {t:%a %Y-%m-%d %H:%M} UTC. Account flat, no open positions, no high-impact news due.")
         jev._down_until = 0.0
         try:
-            d = jev.decide(sym + "m", f"H4:{i}", swing.brief(sub, dsub), f, desk, float(ic._atr(sub).iloc[-1]))
+            d = jev.decide(sym + "m", f"H4:{i}", swing.brief(sub, dsub, sym), f, desk, float(ic._atr(sub).iloc[-1]))
         except Exception as exc:
             d = {"decision": "error", "confidence": 0.0, "reason": str(exc)[:160]}
         return sym, i, t, d

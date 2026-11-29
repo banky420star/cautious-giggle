@@ -1600,7 +1600,7 @@ def main(live=False):
                                 if _h4 is not None:
                                     _h4f = _h4.reset_index().rename(columns={"index": "time"})
                                     _h4f.columns = ["time", "open", "high", "low", "close"]
-                                    gemma_tr.submit(symbol, _slot, _sw.brief(_h4, _d1), _h4f, desk=_desk,
+                                    gemma_tr.submit(symbol, _slot, _sw.brief(_h4, _d1, symbol), _h4f, desk=_desk,
                                                     atr_m5=float(_gatr(_h4).iloc[-1]))
                             else:
                                 gemma_tr.submit(symbol, _slot,
