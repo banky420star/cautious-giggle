@@ -1140,6 +1140,17 @@ def main(live=False):
                 logger.warning(f"{_key} runs on demo rules only (same_on_live is off): not started on this account")
         except Exception as exc:
             logger.warning(f"{_key} unavailable: {exc}")
+    # Gemma coaches Jev (user 2026-11-29): reviews his closed trades, writes lessons and bounded setting changes
+    jev_coach = None
+    try:
+        _jev = next((t for t in llm_trs if t.FILE == "jev_trader"), None)
+        _jc = (((cfg.get("trading") or {}).get("jev_trader") or {}).get("coach") or {})
+        if _jev is not None and bool(_jc.get("enabled", True)):
+            from Python.jev_coach import JevCoach
+            jev_coach = JevCoach(_jc, _jev, logger)
+            logger.info(f"Jev coach ON: {jev_coach.cfg['model']} reviews Jev's trades every {jev_coach.cfg['every_min']:g} min")
+    except Exception as exc:
+        logger.warning(f"Jev coach unavailable: {exc}")
     # Hard no-new-trade windows (news releases, London / New York opens) for the stand-alone traders (2026-11-24)
     from Python.entry_window import EntryWindow
     entry_win = EntryWindow(((cfg.get("trading") or {}).get("entry_window") or {}), LOG_DIR)
@@ -1320,6 +1331,8 @@ def main(live=False):
                 gemma_tr.step(mt5, symbols, can_open=not getattr(risk, "halt", False), block=entry_win.reason)
             except Exception as exc:
                 logger.warning(f"{gemma_tr.NAME} step failed: {exc}")
+        if jev_coach is not None:
+            jev_coach.tick(now)
         if stop_mgr is not None and now - _stops_at[0] >= 10:   # lock in profit on every bot trade (all traders)
             _stops_at[0] = now
             try:

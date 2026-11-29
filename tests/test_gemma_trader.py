@@ -250,3 +250,64 @@ def test_ai_traders_use_their_own_wider_stops(tmp_path):
     assert g.stops_for("XAUUSDm") == (4.0, 6.4) and g.stops_for("BTCUSDm") == (4.0, 6.4)
     m = MetaTrader({"enabled": False}, str(tmp_path))      # meta-brain keeps the stops it was trained on
     assert m.stops_for("XAUUSDm") == (1.5, 2.4) and m.stops_for("BTCUSDm") == (2.0, 3.2)
+
+
+def test_jev_runs_through_options_and_uses_the_picked_stop(tmp_path):
+    from Python.gemma_trader import JevTrader
+    seen = {}
+
+    def ask(state):
+        seen.update(state)
+        return {"choice": "sell_wide", "probabilities": {"sell_wide": 0.40, "sell": 0.25, "buy_tight": 0.20, "hold": 0.15}}
+    j = JevTrader({"enabled": False, "stops": {"default": [4.0, 6.4]}}, str(tmp_path), ask=ask)
+    q = j.question("XAUUSDm")["decision"]["criteria"]
+    assert {"buy_tight", "buy", "buy_wide", "sell_tight", "sell", "sell_wide", "hold"} == set(q)
+    d = j.decide("XAUUSDm", "s1", "brief", _m15())
+    assert d["decision"] == "sell" and d["confidence"] == 0.65          # both sell options add up
+    assert d["option"] == "wide" and d["stops"] == [6.0, 9.6] and "options" in seen["stops"]
+    j.enabled = True
+    j.decisions["XAUUSDm"] = d
+    m = FakeMT5()
+    j.step(m, ["XAUUSDm"])
+    req = m.sent[-1]
+    assert req["type"] == m.ORDER_TYPE_SELL
+    assert abs((req["sl"] - req["price"]) / (req["price"] - req["tp"]) - 6.0 / 9.6) < 0.02   # the wide stop, not 4 / 6.4
+
+
+def test_gemma_coach_reviews_jev_within_bounds(tmp_path):
+    import json as _j
+    from Python.gemma_trader import JevTrader
+    from Python.jev_coach import JevCoach
+    j = JevTrader({"enabled": False, "min_confidence": 0.55}, str(tmp_path))
+    with open(j.events, "w") as f:
+        for i, (sym, pr) in enumerate([("XAGUSDm", -20), ("XAGUSDm", -15), ("XAGUSDm", 5), ("EURUSDm", -10)]):
+            f.write(_j.dumps({"t": 1000 + i, "event": "open", "symbol": sym, "side": "SELL", "ticket": str(i),
+                              "confidence": 0.6, "why": "Jev sell 0.60", "option": "tight"}) + "\n")
+            f.write(_j.dumps({"t": 2000 + i, "event": "closed", "symbol": sym, "ticket": str(i), "reason": "stop"}) + "\n")
+    with open(tmp_path / "trade_events.jsonl", "w") as f:
+        for i, pr in enumerate([-20, -15, 5, -10]):
+            f.write(_j.dumps({"event": "trade_closed", "payload": {"deal_id": i, "ticket": str(i), "profit": pr}}) + "\n")
+    prompts = []
+
+    def gemma(p):
+        prompts.append(p)
+        return {"mistakes": ["sold silver into an uptrend"], "lessons": ["wait for H1 to agree"],
+                "markets": {"XAGUSDm": "use the wide stop", "NOPE": "x"},
+                "min_confidence": 0.95, "sit_out": ["XAGUSDm", "EURUSDm", "BTCUSDm"]}
+    c = JevCoach({}, j, ask=gemma)
+    out = c.review()
+    assert out["settings"]["min_confidence"] == 0.75                     # clamped to conf_max
+    assert out["settings"]["sit_out"] == ["XAGUSDm"]                     # EURUSD has 1 trade, BTC none
+    assert "NOPE" not in out["markets"] and "XAGUSDm" in prompts[0]
+    assert c.review() is None                                            # nothing new to review
+    j.refresh_coach()
+    assert j.cfg["min_confidence"] == 0.75 and "XAGUSDm" in j.cfg["skip_symbols"]
+    assert "wait for H1" in j.coach_note("XAGUSDm") and "wide stop" in j.coach_note("XAGUSDm")
+
+
+def test_jev_hold_stays_hold_when_one_sides_options_add_up(tmp_path):
+    from Python.gemma_trader import JevTrader
+    j = JevTrader({"enabled": False}, str(tmp_path),
+                  ask=lambda s: {"choice": "hold", "probabilities": {"hold": 0.39, "buy": 0.34, "buy_tight": 0.16, "buy_wide": 0.07}})
+    d = j.decide("XAUUSDm", "s1", "brief", _m15())
+    assert d["decision"] == "hold" and "stops" not in d

@@ -372,7 +372,10 @@ class GemmaTrader(AtrTrader):
                 self._event("skip", symbol=sym, reason="risk engine halt" if not can_open else why_not or "max open")
                 self._save()
                 continue
-            self.open(mt5, sym, side, confidence=d["confidence"], why=d["reason"][:200])
+            extra = {"stops": d["stops"], "option": d.get("option")} if d.get("stops") else {}
+            if d.get("saw"):
+                extra["saw"] = d["saw"]          # what Jev read when he traded: his coach reviews it after the close
+            self.open(mt5, sym, side, confidence=d["confidence"], why=d["reason"][:200], **extra)
             if len(self._keys(sym)) > held:
                 today[sym] = today.get(sym, 0) + 1
                 self._save()
@@ -420,7 +423,11 @@ class JevTrader(GemmaTrader):
                 "url": "https://www.jevai.org/api/v1/decisions",
                 "openrouter_url": "https://openrouter.ai/api/alpha/decisions", "openrouter_model": "typesafe/jev-1.13",
                 "key_files": ["~/.config/cautious-giggle/jev.env", "/Volumes/AI_DRIVE/jev-trader/.env", "~/.config/xau-v3/jev.env"], "cooldown_s": 300,
-                "every_min": 5}
+                "every_min": 5,
+                # user 2026-11-29: Jev runs through every option before he trades: each side with a tight, normal or wide
+                # stop (in M5 ATR; "normal" = `stops`), or hold. The trade uses the stop of the option he picks.
+                "options": {"tight": [2.5, 4.0], "normal": None, "wide": [6.0, 9.6]},
+                "coach_file": "jev_coach.json"}   # Gemma's review of Jev's trades (Python/jev_coach.py)
     OWN_WORKER = True
 
     QUESTION = {"decision": {
@@ -447,6 +454,73 @@ class JevTrader(GemmaTrader):
     def __init__(self, cfg, log_dir, logger=None, ask=None):
         super().__init__(cfg, log_dir, logger, ask)
         self._down_until = 0.0
+        self._base_conf = float(self.cfg["min_confidence"])
+        self._base_skip = list(self.cfg.get("skip_symbols") or [])
+        self._coach_mtime = None
+        self.coach: dict = {}
+
+    # ------------------------------------------------------------------ the options Jev runs through
+    def profiles(self, symbol: str) -> dict:
+        """{profile: (stop, target)} in M5 ATR; "normal" is this market's usual `stops`."""
+        out = {}
+        for name, st in (self.cfg.get("options") or {"normal": None}).items():
+            out[name] = tuple(float(x) for x in st) if st else self.stops_for(symbol)
+        return out
+
+    def question(self, symbol: str) -> dict:
+        prof = self.profiles(symbol)
+        crit = {}
+        for name, (sl, tp) in prof.items():
+            for side, way, opp in (("buy", "above", "below"), ("sell", "below", "above")):
+                key = side if name == "normal" else f"{side}_{name}"
+                crit[key] = (f"{side.capitalize()} with a {name} stop: target {tp:g} ATR {way}, stop {sl:g} ATR {opp}. Price "
+                             f"more likely to reach this target before this stop, by enough to beat the cost, and this "
+                             f"stop distance suits how far price is wiggling right now.")
+        crit["hold"] = ("No option has a clear edge after costs, the evidence conflicts, or your own open trades already "
+                        "hold this same bet. Other traders' positions are not a reason to hold.")
+        q = json.loads(json.dumps(self.QUESTION))
+        q["decision"]["criteria"] = crit
+        q["decision"]["instructions"]["question"] = ("Run through every option for `asset` now (buy or sell, each with a "
+                                                     "tight, normal or wide stop, or stand aside) and pick the best one.")
+        q["decision"]["instructions"]["inputs"] += (" `coach` holds your coach's review of your recent trades: the "
+                                                     "mistakes you made and what to do differently. Take it seriously.")
+        return q
+
+    # ------------------------------------------------------------------ Gemma's coaching (Python/jev_coach.py)
+    def refresh_coach(self) -> dict:
+        """Load the coach's latest review; apply its bounded settings (confidence floor, markets to sit out)."""
+        path = os.path.join(os.path.dirname(self.events), str(self.cfg.get("coach_file") or "jev_coach.json"))
+        try:
+            mt = os.path.getmtime(path)
+        except OSError:
+            return self.coach
+        if mt != self._coach_mtime:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    self.coach = json.load(f) or {}
+                self._coach_mtime = mt
+            except (OSError, ValueError):
+                return self.coach
+        s = self.coach.get("settings") or {}
+        self.cfg["min_confidence"] = float(s.get("min_confidence", self._base_conf))
+        self.cfg["skip_symbols"] = sorted(set(self._base_skip) | set(s.get("sit_out") or []))
+        return self.coach
+
+    def coach_note(self, symbol: str) -> str:
+        c = self.coach or {}
+        if not c:
+            return "no review yet"
+        parts = []
+        if c.get("lessons"):
+            parts.append("Lessons: " + " ".join(f"({i + 1}) {x}" for i, x in enumerate(c["lessons"][:6])))
+        note = (c.get("markets") or {}).get(symbol) or (c.get("markets") or {}).get(symbol.rstrip("m"))
+        if note:
+            parts.append(f"On this market: {note}")
+        return " ".join(parts) or "no review yet"
+
+    def step(self, mt5, symbols, can_open: bool = True, now: float | None = None, block=None) -> None:
+        self.refresh_coach()
+        super().step(mt5, symbols, can_open, now, block)
 
     def _post(self, url, key, body, extra_headers=None) -> dict:
         import urllib.request
@@ -457,10 +531,11 @@ class JevTrader(GemmaTrader):
         with urllib.request.urlopen(req, timeout=float(self.cfg["timeout_s"])) as r:
             return json.loads(r.read().decode())
 
-    def ask_jev(self, state: dict) -> dict:
+    def ask_jev(self, state: dict, question: dict | None = None) -> dict:
         """{"choice", "probabilities"} from the first route that answers. OpenRouter's Decisions API with
         typesafe/jev-1.13 comes first: it is the route Quant-OS and jev-trader run on; jevai.org is the backup."""
         import urllib.error
+        question = question or self.QUESTION
         errors = []
         files = self.cfg.get("key_files") or ()
         for route in self.cfg.get("routes") or ("openrouter", "jevai"):
@@ -471,7 +546,7 @@ class JevTrader(GemmaTrader):
                         errors.append("openrouter: no OPENROUTER_API_KEY")
                         continue
                     js = self._post(self.cfg["openrouter_url"], key, {"model": self.cfg["openrouter_model"],
-                                                                      "state": state, "questions": self.QUESTION},
+                                                                      "state": state, "questions": question},
                                     {"HTTP-Referer": "https://localhost/cautious-giggle", "X-Title": "cautious-giggle"})
                     a = (js.get("answers") or {}).get("decision") or {}
                     if a.get("choice"):
@@ -483,7 +558,7 @@ class JevTrader(GemmaTrader):
                         errors.append("jevai: no JEV_API_KEY")
                         continue
                     js = self._post(self.cfg["url"], key, {"model": self.cfg["model"], "state": state,
-                                                           "questions": self.QUESTION})
+                                                           "questions": question})
                     if int(js.get("code", -1)) != 0:
                         raise RuntimeError(f"code {js.get('code')}: {js.get('message')}")
                     a = (js.get("data") or {}).get("answers", {}).get("decision") or {}
@@ -508,18 +583,38 @@ class JevTrader(GemmaTrader):
         atr = float(atr_m5) if atr_m5 else (float((a or {}).get("atr") or 0.0) / 3 ** 0.5)
         cost = mb.SPREAD_BPS.get(mb.base(symbol), 1.0) / 1e4 * (a["price"] if a else 1.0) / (atr or 1e9) / sl
         asset = ASSETS.get(symbol, symbol)
-        state = {"asset": asset, "stops": f"stop {sl:g} ATR, target {tp:g} ATR (reward/risk {tp / sl:.1f})",
+        prof = self.profiles(symbol)
+        self.refresh_coach()
+        state = {"asset": asset, "stops": "options: " + "; ".join(
+                     f"{n} stop {p[0]:g} ATR, target {p[1]:g} ATR (cost {cost * sl / p[0]:.3f} of the stop)" for n, p in prof.items()),
                  "cost": round(cost, 3), "risk_per_trade": f"{float(self.cfg['risk_pct']):g}%",
-                 "council": brief, "smc": smc.describe(a, asset) if a else "not available", "desk": desk or "not available"}
+                 "council": brief, "smc": smc.describe(a, asset) if a else "not available", "desk": desk or "not available",
+                 "coach": self.coach_note(symbol)}
+        q = self.question(symbol)
         try:
-            ans = (self._ask or self.ask_jev)(state)
+            ans = self._ask(state) if self._ask else self.ask_jev(state, q)
         except Exception:
             self._down_until = time.time() + float(self.cfg["cooldown_s"])
             raise
-        probs = {k: float(v) for k, v in (ans.get("probabilities") or {}).items()}
-        dec = str(ans.get("choice", "hold")).lower()
-        dec = dec if dec in ("buy", "sell") else "hold"
-        conf = probs.get(dec, float(ans.get("confidence", 1.0 if not probs else 0.0) or 0.0))
-        why = "Jev " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(probs.items(), key=lambda x: -x[1])) if probs else "Jev"
-        return {"t": time.time(), "stamp": stamp, "decision": dec, "confidence": round(max(0.0, min(1.0, conf)), 2),
-                "reason": why, "desk": (desk or "")[:1500]}
+        probs = {str(k).lower(): float(v) for k, v in (ans.get("probabilities") or {}).items()}
+        choice = str(ans.get("choice", "hold")).lower()
+        if not probs:
+            probs = {choice: float(ans.get("confidence", 1.0) or 0.0)}
+        # Jev's own pick sets the side (his top option, or his answer): a hold stays a hold even when the three
+        # options of one side add up to more. The confidence is that side's probability over all its options.
+        side_p = {sd: sum(v for k, v in probs.items() if k.split("_")[0] == sd) for sd in ("buy", "sell", "hold")}
+        top = max(probs, key=probs.get) if probs else choice
+        dec = top.split("_")[0] if top.split("_")[0] in side_p else "hold"
+        conf = side_p[dec]
+        out = {"t": time.time(), "stamp": stamp, "decision": dec if dec in ("buy", "sell") else "hold",
+               "confidence": round(max(0.0, min(1.0, conf)), 2),
+               "reason": "Jev " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(probs.items(), key=lambda x: -x[1])[:5]),
+               "desk": (desk or "")[:1500], "saw": (brief or "")[:700]}
+        if out["decision"] != "hold":
+            opts = {k: v for k, v in probs.items() if k.split("_")[0] == dec}
+            best = max(opts, key=opts.get)
+            name = best.split("_", 1)[1] if "_" in best else "normal"
+            if name in prof:
+                out["option"] = name
+                out["stops"] = list(prof[name])
+        return out

@@ -137,7 +137,8 @@ class AtrTrader:
             return
         df = pd.DataFrame(list(rates) if not hasattr(rates, "dtype") else rates)
         atr = float(_atr(df[["open", "high", "low", "close"]].astype(float)).iloc[-1])
-        sl_m, tp_m = self.stops_for(sym)
+        own = why.pop("stops", None)       # a trader that picked its own stop / target for this trade (Jev's options)
+        sl_m, tp_m = (float(own[0]), float(own[1])) if own else self.stops_for(sym)
         px = float(tick.ask if side > 0 else tick.bid)
         sl, tp = px - side * sl_m * atr, px + side * tp_m * atr
         sz = risk_lots(mt5, sym, px, sl, self.cfg["risk_pct"], self.cfg["min_lot_max_risk_pct"])

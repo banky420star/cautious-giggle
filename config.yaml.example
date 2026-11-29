@@ -96,6 +96,16 @@ trading:
     min_confidence: 0.55           # trades only when Jev gives the side at least this probability (user 2026-11-24: was 0.6)
     every_min: 5                   # user 2026-11-24: asks Jev every 5 minutes (not once per M15 bar); ~84 calls/hour
     stops: {default: [4.0, 6.4]}    # user 2026-11-24: stop / target in M5 ATR (was 2.0/3.2, gold 1.5/2.4): too tight, normal wiggles stopped them out
+    options: {tight: [2.5, 4.0], normal: null, wide: [6.0, 9.6]}   # user 2026-11-29: Jev runs through every option
+                                   # (buy / sell x tight / normal / wide stop, in M5 ATR; normal = stops) and the trade uses the one he picks
+    coach:                         # Gemma reviews Jev's closed trades: mistakes, lessons, bounded settings (Python/jev_coach.py)
+      enabled: true
+      every_min: 60
+      model: "gemma4:e4b-it-qat"
+      conf_min: 0.50               # Gemma may move Jev's min_confidence only inside [conf_min, conf_max]
+      conf_max: 0.75
+      sit_out_min_trades: 3        # and sit him out only on markets with >= 3 closed trades and a net loss
+      sit_out_max: 3
   entry_window:                    # no new Gemma / Jev / meta-brain trades around news and London / New York opens
     enabled: true                  # (Python/entry_window.py, user 2026-11-24)
     high_before_min: 30
