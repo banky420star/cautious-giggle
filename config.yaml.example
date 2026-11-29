@@ -152,6 +152,8 @@ trading:
   demo_exploration:          # trade a gate-failing model small so memory can learn (demo; live too when same_on_live)
     enabled: true
     size_scale: 0.5          # fraction of normal size; 0 on real money UNLESS same_on_live is true
+  tradingview_voters:        # TradingView community strategies as council voters (Python/tv_strategies.py):
+    enabled: false           # squeeze, ut_bot, wavetrend, chandelier, hull, range_filter, vix_fix; Jev sees them too
   council:                   # indicator council (Python/indicator_council.py), weighted by model memory
     enabled: true
     allow_live: false        # weights come from history replay; real-money accounts need explicit opt-in

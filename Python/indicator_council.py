@@ -32,6 +32,27 @@ STRATEGIES = {
     "supertrend": "ATR trailing trend",
 }
 
+# TradingView community strategies (Python/tv_strategies.py): extra voters, off until
+# trading.tradingview_voters.enabled turns them on (Server_AGI calls use_tradingview).
+from Python import tv_strategies as _tv  # noqa: E402
+
+TV_STRATEGIES = dict(_tv.STRATEGIES)
+_TV = {"on": False}
+
+
+def use_tradingview(on: bool = True) -> None:
+    """Add (or drop) the TradingView voters in votes() / readings() for this process."""
+    _TV["on"] = bool(on)
+    for k, v in TV_STRATEGIES.items():
+        if on:
+            STRATEGIES[k] = v
+        else:
+            STRATEGIES.pop(k, None)
+
+
+def tradingview_on() -> bool:
+    return _TV["on"]
+
 
 def _ema(x: pd.Series, n: int) -> pd.Series:
     return x.ewm(span=n, adjust=False).mean()
@@ -110,6 +131,8 @@ def votes(df: pd.DataFrame) -> pd.DataFrame:
         st[i] = dirn
     out["supertrend"] = st
 
+    if _TV["on"]:
+        out = pd.concat([out, _tv.votes(df)], axis=1)
     return out.replace([np.inf, -np.inf], np.nan).fillna(0.0).astype(float)
 
 
@@ -231,7 +254,7 @@ def describe(key: str) -> str:
     except Exception:
         pass
     name, _, tf = key.partition("@")
-    return f"{STRATEGIES.get(name, name)} ({tf or 'M5'})"
+    return f"{STRATEGIES.get(name, TV_STRATEGIES.get(name, name))} ({tf or 'M5'})"
 
 
 # --------------------------------------------------------------------------- why each strategy votes
@@ -324,6 +347,11 @@ def readings(df: pd.DataFrame) -> dict:
     out["supertrend"] = _r(gap, -6, 6, [0, 6], [-6, 0], f"{'UP' if dirn > 0 else 'DOWN'} trail",
                            f"Trend is {'up' if dirn > 0 else 'down'}: price {px:.5g} is {abs(gap):.1f} ATR "
                            f"{'above' if gap >= 0 else 'below'} its ATR trailing stop at {trail:.5g}; it flips if price closes past it.", 1)
+    if _TV["on"]:
+        try:
+            out.update(_tv.readings(df, _r))
+        except Exception:   # war-room text only; never blocks the decision
+            pass
     return out
 
 

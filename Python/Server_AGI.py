@@ -1186,6 +1186,12 @@ def main(live=False):
         logger.info("demo learning mode OFF")
     explore_cache: dict = {}
     council_cfg = ((cfg.get("trading", {}) or {}).get("council", {}) or {})
+    # TradingView community strategies as extra council voters (Python/tv_strategies.py); Jev, Gemma and the
+    # council all see them once on. Off by default: they start unscored in the model memory.
+    if bool((((cfg.get("trading", {}) or {}).get("tradingview_voters", {}) or {}).get("enabled", False))):
+        from Python.indicator_council import TV_STRATEGIES, use_tradingview
+        use_tradingview(True)
+        logger.info("TradingView voters ON: " + ", ".join(TV_STRATEGIES))
     # Council weights are learned from history replay (in-sample), so on a real-money account it
     # only votes when explicitly allowed.
     council_allowed = bool(council_cfg.get("enabled", True)) and (
