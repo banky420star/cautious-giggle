@@ -10,7 +10,7 @@
 set -e
 HERE="${0:A:h}"
 ROOT="${HERE:h}"
-VER="1.0.0"
+VER="1.0.1"
 BUILD="$(date +%Y%m%d%H%M)"
 NAME="Cautious Giggle"
 ID="com.cautiousgiggle.app"
