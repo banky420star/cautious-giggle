@@ -311,3 +311,6 @@ button.link { background: none; border: 0; padding: 0; color: var(--text-2, inhe
   .rail::-webkit-scrollbar { display: none; }
   .rail button { flex: 1 1 0; min-width: 44px; padding: 7px 1px; font-size: 9.5px; line-height: 1.15; letter-spacing: -.01em; white-space: nowrap; }
 }
+.pl-lift { flex-basis: 100%; margin-top: 6px; display: flex; flex-direction: column; gap: 8px; }
+.pl-lift .field { max-width: 260px; }
+.pl-lift .row-btns { justify-content: flex-start; align-items: center; gap: 10px; font-size: 12.5px; }

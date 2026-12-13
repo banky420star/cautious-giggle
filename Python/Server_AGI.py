@@ -1323,6 +1323,12 @@ def main(live=False):
         # Fresh account state every loop: the daily-loss guard must not run on a
         # snapshot that is up to a heartbeat interval old.
         snap = _account_snapshot()
+        try:   # the dashboard's "Lift halt" clears the saved halt; take it without a restart
+            if supervisor.refresh_halt():
+                _append_audit("risk_halt_lifted", {"by": "operator", "source": "risk_supervisor_state"})
+                logger.warning("risk halt lifted by the operator: new trades allowed again")
+        except Exception as exc:
+            logger.warning(f"risk halt refresh failed: {exc}")
         if snap.get("equity") is not None:
             risk.update_equity(float(snap["equity"]))
         guard_snap = dict(snap)

@@ -1,6 +1,6 @@
 import React from "react";
 import { RefreshCw } from "lucide-react";
-import { Empty, money, tone, usePoll } from "./ui.jsx";
+import { api, Empty, money, tone, usePoll } from "./ui.jsx";
 
 const ago = (s) => (s == null ? "—" : s < 90 ? `${Math.round(s)}s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${(s / 3600).toFixed(1)} h ago`);
 const NAME = { XAUUSDm: "Gold", BTCUSDm: "Bitcoin", EURUSDm: "EUR/USD", USDJPYm: "USD/JPY", XAGUSDm: "Silver", ETHUSDm: "Ether", USOILm: "Oil" };
@@ -21,6 +21,36 @@ function Stage({ n, title, status, what, children }) {
         {children && <div className="pl-stats">{children}</div>}
       </section>
     </li>
+  );
+}
+
+const CONFIRM = "LIFT HALT";
+
+function LiftHalt({ until }) {
+  const [phrase, setPhrase] = React.useState("");
+  const [msg, setMsg] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const when = until ? new Date(until).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "its end time";
+  const lift = async () => {
+    setBusy(true);
+    try {
+      const r = await api("/api/risk/lift_halt", { confirm: phrase });
+      setMsg({ ok: !!r.ok, text: r.ok ? "Halt lifted. The bot may open trades again." : (r.error || "The request failed.") });
+    } catch {
+      setMsg({ ok: false, text: "Can't reach the dashboard server." });
+    }
+    setBusy(false);
+  };
+  return (
+    <div className="pl-lift">
+      <p className="help">New trades are stopped after a loss. They would start again by themselves at {when}. Lifting the halt lets the bot trade again now; trades already open are not touched. If the loss that stopped it still stands, the halt comes back at the next trade attempt.</p>
+      <label className="field"><span className="f-l">Type <b>{CONFIRM}</b> to confirm.</span>
+        <input value={phrase} onChange={(e) => setPhrase(e.target.value)} placeholder={CONFIRM} /></label>
+      <div className="row-btns">
+        <button className="btn danger" disabled={phrase.trim().toUpperCase() !== CONFIRM || busy} onClick={lift}>{busy ? "Lifting…" : "Lift halt"}</button>
+        {msg && <span className={msg.ok ? "up" : "down"}>{msg.text}</span>}
+      </div>
+    </div>
   );
 }
 
@@ -91,6 +121,7 @@ export default function Pipeline() {
           <Stat label="Today" value={money(P.today, true)} cls={tone(P.today)} />
           <Stat label="Risk halt" value={P.halted ? "ON: no new trades" : "off"} cls={P.halted ? "down" : ""} />
           {P.watchdog_1h > 0 && <Stat label="Watchdog restarts, last hour" value={P.watchdog_1h} cls="down" />}
+          {P.halted && <LiftHalt until={P.halt_until} />}
         </Stage>
 
         <Stage n={6} title="Broker" status="ok"

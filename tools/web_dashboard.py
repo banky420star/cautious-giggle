@@ -1197,6 +1197,7 @@ def pipeline_view(snap: dict | None = None) -> dict:
         llm[name] = {"answered": len(last), "last_s": round(now - max(ts)) if ts else None,
                      "errors": sum(1 for v in last.values() if v.get("error"))}
     acc = snap.get("account") or {}
+    halted, halt_until = _risk_halted()
     out = {
         "t": now,
         "loop": {"markets": len(syms), "decisions_1h": count("DECISION "),
@@ -1217,7 +1218,7 @@ def pipeline_view(snap: dict | None = None) -> dict:
                     "today": acc.get("today"), "daily_limit": acc.get("daily_loss_limit"),
                     "used_pct": (None if acc.get("today") is None else
                                  round(100 * max(0.0, -float(acc["today"])) / float(acc.get("daily_loss_limit") or 1), 1)),
-                    "halted": _risk_halted(), "watchdog_1h": count("WATCHDOG")},
+                    "halted": halted, "halt_until": halt_until, "watchdog_1h": count("WATCHDOG")},
         "broker": {"orders_1h": count("ORDER_SEND"), "open": len(blot), "equity": acc.get("equity"),
                    "floating": acc.get("floating")},
         "learn": {"memory_updates_1h": sum(1 for _, _, x in rows if "model memory" in x.lower() or "memory update" in x.lower()),
@@ -1230,19 +1231,61 @@ def pipeline_view(snap: dict | None = None) -> dict:
     return out
 
 
-def _risk_halted() -> bool:
-    """True while the risk guard blocks new trades (its state file for the active account says so)."""
+def _risk_state_path() -> str:
+    """The risk guard's state file for the active account (without an account in the environment: the one changed last)."""
     import glob
-    from datetime import datetime, timezone
-    files = sorted(glob.glob(os.path.join(ROOT, "logs", "risk_supervisor_state_*.json")), key=os.path.getmtime)
     acct = "".join(ch for ch in os.environ.get("EXNESS_ACCOUNT_ID", "") if ch.isalnum())
-    pick = [f for f in files if acct and f.endswith(f"_{acct}.json")] or files[-1:]
+    if acct:
+        return os.path.join(ROOT, "logs", f"risk_supervisor_state_{acct}.json")
+    files = sorted(glob.glob(os.path.join(ROOT, "logs", "risk_supervisor_state_*.json")), key=os.path.getmtime)
+    return files[-1] if files else os.path.join(ROOT, "logs", "risk_supervisor_state.json")
+
+
+def _risk_halted() -> tuple[bool, str | None]:
+    """(halted, until-iso) from the risk guard's state file for the active account: it says when new trades are blocked."""
+    from datetime import datetime, timezone
     try:
-        with open(pick[0], encoding="utf-8") as f:
-            hu = (json.load(f) or {}).get("halt_until")
-        return bool(hu) and datetime.fromisoformat(hu) > datetime.now(timezone.utc)
+        with open(_risk_state_path(), encoding="utf-8") as f:
+            hu = (json.load(f) or {}).get("halt_until") or None
+        return bool(hu) and datetime.fromisoformat(hu) > datetime.now(timezone.utc), hu
     except (OSError, ValueError, IndexError, TypeError):
-        return False
+        return False, None
+
+
+LIFT_CONFIRM = "LIFT HALT"
+
+
+def lift_risk_halt(confirm: str) -> dict:
+    """Clear the risk halt by hand ("Lift halt" on the Protection panel). Only the saved halt goes: the
+    loss limit and the drawdown limit are checked again on the next trade attempt, so a halt whose
+    cause is still there comes straight back. Positions already open are not touched."""
+    from datetime import datetime, timezone
+    if str(confirm or "").strip().upper() != LIFT_CONFIRM:
+        return {"ok": False, "error": f"type {LIFT_CONFIRM} to confirm"}
+    halted, until = _risk_halted()
+    if not halted:
+        return {"ok": False, "error": "no halt is on right now"}
+    path = _risk_state_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f) or {}
+        state["halt_until"] = None
+        state["halt_lifted"] = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "was_until": until,
+                                "by": "operator (dashboard)"}
+        tmp = path + ".lift.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"could not clear the halt: {exc}"}
+    try:   # same line shape as the bot's own audit events (Python/Server_AGI._append_audit)
+        with open(os.path.join(ROOT, "logs", "audit_events.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                                "event": "risk_halt_lifted",
+                                "payload": {"by": "operator", "where": "dashboard", "was_until": until}}) + "\n")
+    except OSError:
+        pass
+    return {"ok": True, "was_until": until}
 
 
 def _lstm_retrain_status() -> str | None:
@@ -1349,6 +1392,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(409, {"ok": False, "error": "switch to demo before changing the live keys"})
             return self._json(200, ap.save_live(*(str(body.get(k, "") or "")[:4000]
                                                   for k in ("api_key", "account_id", "gateway", "private_key"))))
+        if path == "/api/risk/lift_halt":
+            return self._json(200, lift_risk_halt(body.get("confirm", "")))
         prof = str(body.get("profile", ""))
         if path == "/api/account/check" and prof in ap.FILES:
             return self._json(200, ap.check(prof))

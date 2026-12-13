@@ -46,6 +46,38 @@ class RiskSupervisor:
         self.last_trade_at_by_symbol: dict[str, dt.datetime] = {}
         self.halt_until: dt.datetime | None = None
         self._load_state()
+        self._state_mtime = self._file_mtime()
+
+    def _file_mtime(self) -> float:
+        """Time of the last change to the state file (0 when it does not exist)."""
+        try:
+            return os.path.getmtime(self._state_path())
+        except OSError:
+            return 0.0
+
+    def refresh_halt(self) -> bool:
+        """Take the halt from the state file, so an operator who lifted it there (the dashboard's
+        "Lift halt") is heard without a restart. True only when a halt ended this call. The bot's
+        own saves move the file too: those still carry a halt, so nothing is lifted by them."""
+        mtime = self._file_mtime()
+        if self.halt_until is None or mtime <= self._state_mtime:
+            return False
+        self._state_mtime = mtime
+        try:
+            with open(self._state_path(), "r", encoding="utf-8") as f:
+                still_halted = bool((json.load(f) or {}).get("halt_until"))
+        except (OSError, ValueError):
+            return False
+        if still_halted:
+            return False
+        was_until = self.halt_until
+        self.halt_until = None
+        try:
+            from loguru import logger
+            logger.warning(f"RISK HALT LIFTED | was until {was_until.isoformat()}: the operator lifted it, new trades allowed")
+        except Exception:
+            pass
+        return True
 
     def _state_path(self) -> str:
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
