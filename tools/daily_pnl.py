@@ -2,7 +2,7 @@
 
 Closed trades come from the broker's deal history (profit + commission + swap), so deposits and withdrawals never
 count as profit or loss. Each run appends a row to logs/daily_pnl.csv, writes logs/daily_pnl_latest.txt and sends the
-report to Telegram (the bot's telegram: config), or shows a Mac notification while Telegram isn't set up. launchd runs it at 00:05 for the day that just ended (scripts/mac/service_run.sh dailypnl).
+report to Telegram (the bot's telegram: config), or shows a Mac notification while Telegram isn't set up. The running bot starts it once a day at 00:05 local time for the day that just ended (Python/daily_jobs.py; it was a launchd job until 2026-12-13, and launchd could not reach the drive).
 
   python tools/daily_pnl.py                    # yesterday, send once (skips a day already sent)
   python tools/daily_pnl.py --date 2026-11-25  # a given day

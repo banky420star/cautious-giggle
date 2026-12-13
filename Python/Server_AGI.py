@@ -1312,6 +1312,11 @@ def main(live=False):
                 maybe_start_scout(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), now, logger)
             except Exception as e:
                 logger.warning(f"market scout start failed: {e}")
+        try:        # yesterday's P&L to Telegram at 00:05 local time (was a launchd job; Python/daily_jobs.py)
+            from Python.daily_jobs import maybe_start_daily_pnl
+            maybe_start_daily_pnl(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), now, logger)
+        except Exception as e:
+            logger.warning(f"daily P&L report start failed: {e}")
 
         if not _ensure_mt5_connected(cfg, symbols):
             alerter.alert(f"MT5 disconnected; retrying in {int(reconnect_backoff)}s")
