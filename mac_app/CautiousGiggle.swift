@@ -290,11 +290,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, WKN
         statusText.stringValue = busyText
         startItem?.isEnabled = false
         stopItem?.isEnabled = false
+        let starting = script.hasSuffix("start_bot.sh")
         DispatchQueue.global().async {
-            _ = self.project.script(script)
-            Thread.sleep(forTimeInterval: 4)
-            DispatchQueue.main.async { self.busy = false; self.refreshStatus() }
+            let out = self.project.script(script)
+            var ok = !starting
+            if starting {                                     // the bot loads its models first: allow 2 minutes
+                for _ in 0..<60 { if self.project.botRunning { ok = true; break }; Thread.sleep(forTimeInterval: 2) }
+            } else { Thread.sleep(forTimeInterval: 4) }
+            DispatchQueue.main.async {
+                self.busy = false
+                self.refreshStatus()
+                if !ok { self.startFailed(out) }
+            }
         }
+    }
+
+    /// Start was pressed and no bot is running two minutes later: say so, with the last lines of its log.
+    func startFailed(_ scriptOutput: String) {
+        let log = (try? String(contentsOfFile: project.path("logs/server_stdout.log"), encoding: .utf8)) ?? ""
+        let tail = log.split(separator: "\n").suffix(8).map { String($0.prefix(160)) }.joined(separator: "\n")
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = "The bot didn't start"
+        a.informativeText = "No trading bot is running two minutes after Start.\n\n"
+            + (tail.isEmpty ? scriptOutput.suffix(400) + "" : "Last lines of its log:\n" + tail)
+            + "\n\nIf macOS asked to let Cautious Giggle use the external drive, click Allow and press Start again."
+        a.addButton(withTitle: "Open Logs")
+        a.addButton(withTitle: "OK")
+        if a.runModal() == .alertFirstButtonReturn { openLogs(nil) }
     }
 
     @objc func reload(_ sender: Any?) {
@@ -392,6 +415,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, WKN
         NSApp.mainMenu = main
     }
 }
+
+// MARK: keeper (headless): `CautiousGiggle --keeper [project root]`
+//
+// Runs the trading bot and restarts it if it exits, until .tmp/stop appears. scripts/mac/start_bot.sh launches it
+// through LaunchServices (`open -n -g -j -a "Cautious Giggle" --args --keeper`), so it is a process of its own:
+//   * it holds this app's permission for the external drive itself, not through whoever clicked Start
+//     (2026-11-30: a loop started from the app window lost file + network access when that app was replaced);
+//   * it is not a launchd service: launchd cannot open files on an external drive, so the bot service failed on
+//     every start (2,875 times between 2026-11-30 and 2026-12-12, exit 127 "can't open input file").
+// After the app is rebuilt or reinstalled, stop and start the bot once so the keeper is the new build.
+//
+// While the keeper runs, macOS sends a double-click on the app (Dock, Finder, Desktop shortcut) to it as a
+// "reopen" event instead of starting the window app, so nothing appeared. The keeper passes it on: it brings
+// up the window app, or opens a new one.
+final class KeeperReopen: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let me = getpid()
+        if let win = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .first(where: { $0.processIdentifier != me && $0.activationPolicy == .regular }) {
+            win.activate()
+        } else {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            p.arguments = ["-n", Bundle.main.bundlePath]
+            try? p.run()
+        }
+        return false
+    }
+}
+
+func runKeeper(_ args: [String]) -> Never {
+    let nsapp = NSApplication.shared
+    nsapp.setActivationPolicy(.accessory)                     // no Dock icon, no window; still gets the reopen event below
+    // keep the Mac awake while the bot runs (what `caffeinate -is` did for the shell loop)
+    let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .suddenTerminationDisabled,
+                                                                .automaticTerminationDisabled],
+                                                      reason: "Cautious Giggle trading bot is running")
+    var root: Project? = nil
+    if let i = args.firstIndex(of: "--keeper"), i + 1 < args.count { root = Project(root: URL(fileURLWithPath: args[i + 1])) }
+    guard let project = root ?? Project.find() else { exit(2) }
+    let fm = FileManager.default
+    let r = project.root.path
+    try? fm.createDirectory(atPath: project.path(".tmp"), withIntermediateDirectories: true)
+    try? fm.createDirectory(atPath: project.path("logs"), withIntermediateDirectories: true)
+    let pidFile = project.path(".tmp/supervisor.pid")
+    if let s = try? String(contentsOfFile: pidFile, encoding: .utf8), let old = Int32(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+       old > 0, old != getpid(), kill(old, 0) == 0,
+       Project.run("/bin/ps", ["-o", "command=", "-p", String(old)]).contains("--keeper") {
+        exit(0)                                               // a keeper is already running
+    }
+    try? String(getpid()).write(toFile: pidFile, atomically: true, encoding: .utf8)
+    func note(_ text: String) {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let line = "\(f.string(from: Date())) keeper: \(text)\n"
+        if let h = FileHandle(forWritingAtPath: project.path("logs/server_stdout.log")) {
+            h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+        } else { try? line.write(toFile: project.path("logs/server_stdout.log"), atomically: true, encoding: .utf8) }
+    }
+    var child: Process? = nil
+    var stopping = false
+    signal(SIGTERM, SIG_IGN)
+    let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    term.setEventHandler {
+        stopping = true
+        child?.terminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { exit(0) }
+    }
+    term.resume()
+    DispatchQueue.global().async {
+        var fastFails = 0
+        while !stopping && !fm.fileExists(atPath: project.path(".tmp/stop")) {
+            guard fm.isExecutableFile(atPath: project.path(".venv/bin/python")) else {
+                note("project not reachable (drive unplugged, or macOS has not allowed this app to use it): waiting")
+                Thread.sleep(forTimeInterval: 30)
+                continue
+            }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            p.arguments = ["-c", "cd \"\(r)\" && source scripts/mac/account_env.sh >/dev/null 2>&1 || { echo \"account settings missing (~/.exness)\"; exit 78; }; "
+                           + "export PYTHONPATH=\"\(r)\" PYTHONUNBUFFERED=1; "
+                           + "exec .venv/bin/python Python/Server_AGI.py >> logs/server_stdout.log 2>&1"]
+            p.currentDirectoryURL = project.root
+            note("starting Server_AGI")
+            let began = Date()
+            do { try p.run() } catch { note("could not start: \(error.localizedDescription)"); Thread.sleep(forTimeInterval: 30); continue }
+            child = p
+            p.waitUntilExit()
+            child = nil
+            if stopping || fm.fileExists(atPath: project.path(".tmp/stop")) { break }
+            fastFails = Date().timeIntervalSince(began) < 60 ? fastFails + 1 : 0
+            let wait = min(600.0, 30.0 * Double(max(1, fastFails)))          // back off when it dies at once
+            note("Server_AGI exited (\(p.terminationStatus)), restarting in \(Int(wait))s")
+            Thread.sleep(forTimeInterval: wait)
+        }
+        note("stopped")
+        try? fm.removeItem(atPath: project.path(".tmp/stop"))
+        try? fm.removeItem(atPath: pidFile)
+        exit(0)
+    }
+    let reopen = KeeperReopen()
+    nsapp.delegate = reopen
+    nsapp.run()
+    ProcessInfo.processInfo.endActivity(awake)
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--keeper") { runKeeper(CommandLine.arguments) }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

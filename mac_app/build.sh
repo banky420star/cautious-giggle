@@ -10,7 +10,7 @@
 set -e
 HERE="${0:A:h}"
 ROOT="${HERE:h}"
-VER="1.0.1"
+VER="1.0.3"
 BUILD="$(date +%Y%m%d%H%M)"
 NAME="Cautious Giggle"
 ID="com.cautiousgiggle.app"
@@ -146,7 +146,18 @@ if [[ $1 == install ]]; then
     rm -rf ~/Applications/"$NAME (browser launcher).app"
     mv "$OLD" ~/Applications/"$NAME (browser launcher).app"
   fi
-  rm -rf "$OLD"; ditto "$APP" "$OLD"
+  # Never delete or rewrite the bundle a running keeper was started from: macOS can kill a process whose app
+  # files are replaced under it (2026-12-13: reinstalling while the bot ran took its keeper down, leaving the bot
+  # with nobody to restart it). Move the old bundle aside instead; the running keeper keeps its own files.
+  if [[ -d $OLD ]]; then
+    ASIDE="$HERE/build/replaced"; mkdir -p "$ASIDE"
+    find "$ASIDE" -maxdepth 1 -name "*.app" -mtime +7 -exec rm -rf {} + 2>/dev/null
+    mv "$OLD" "$ASIDE/$NAME-$(date +%Y%m%d-%H%M%S).app"
+  fi
+  ditto "$APP" "$OLD"
+  if pgrep -f "$NAME.app/Contents/MacOS/CautiousGiggle --keeper" >/dev/null; then
+    print "  note: the bot's keeper is still the previous build; Stop Bot and Start Bot once to switch it over"
+  fi
   for L in ~/Desktop/"$NAME.app" ~/Desktop/"$NAME"; do [[ -L $L ]] && rm -f "$L"; done
   ln -s "$OLD" ~/Desktop/"$NAME"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$OLD" 2>/dev/null || true
