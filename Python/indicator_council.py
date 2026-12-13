@@ -32,6 +32,27 @@ STRATEGIES = {
     "supertrend": "ATR trailing trend",
 }
 
+# TradingView community strategies (Python/tv_strategies.py): extra voters, off until
+# trading.tradingview_voters.enabled turns them on (Server_AGI calls use_tradingview).
+from Python import tv_strategies as _tv  # noqa: E402
+
+TV_STRATEGIES = dict(_tv.STRATEGIES)
+_TV = {"on": False}
+
+
+def use_tradingview(on: bool = True) -> None:
+    """Add (or drop) the TradingView voters in votes() / readings() for this process."""
+    _TV["on"] = bool(on)
+    for k, v in TV_STRATEGIES.items():
+        if on:
+            STRATEGIES[k] = v
+        else:
+            STRATEGIES.pop(k, None)
+
+
+def tradingview_on() -> bool:
+    return _TV["on"]
+
 
 def _ema(x: pd.Series, n: int) -> pd.Series:
     return x.ewm(span=n, adjust=False).mean()
@@ -110,6 +131,8 @@ def votes(df: pd.DataFrame) -> pd.DataFrame:
         st[i] = dirn
     out["supertrend"] = st
 
+    if _TV["on"]:
+        out = pd.concat([out, _tv.votes(df)], axis=1)
     return out.replace([np.inf, -np.inf], np.nan).fillna(0.0).astype(float)
 
 
@@ -133,23 +156,36 @@ def context_series(df: pd.DataFrame) -> pd.Series:
     return pd.Series([f"{t}|{v}|{s}" for t, v, s in zip(trend, vol, session)], index=df.index)
 
 
-def council_vote(latest_votes: dict, assessments: dict, weights: dict | None = None) -> dict:
+def council_vote(latest_votes: dict, assessments: dict, weights: dict | None = None, abstain_zero: bool = True) -> dict:
     """Combine the latest votes using the memory's verdict per strategy for the current context.
-    `weights` gives some voters (the external models) more say than a single indicator."""
+    `weights` gives some voters (the external models) more say than a single indicator.
+
+    abstain_zero (2026-11-24): an external model (one listed in `weights`) that votes exactly 0 has no opinion
+    (the gold order-block voter with no zone near price ~98% of the time, the news reader with no or mixed
+    headlines). It now sits that call out instead of counting as a heavy "flat" vote: on gold those zeros held
+    12 of ~72 weight units and pulled the signal ~17% toward doing nothing. Indicators keep their 0 = neutral."""
     num = den = 0.0
-    used, ignored = [], []
+    num0 = den0 = 0.0          # the old rule (zeros counted), kept for comparison in the log
+    used, ignored, abstained = [], [], []
     for name, v in latest_votes.items():
         a = assessments.get(name) or {}
         mult = float(a.get("mult", 1.0)) * float((weights or {}).get(name, 1.0))
         if a.get("verdict") == "doesn't work":
             ignored.append(name)
             continue
+        num0 += mult * float(v)
+        den0 += mult
+        if abstain_zero and weights and name in weights and float(v) == 0.0:
+            abstained.append(name)
+            continue
         num += mult * float(v)
         den += mult
         if abs(v) > 0.05:
             used.append(name)
     raw = num / den if den > 0 else 0.0
+    raw0 = num0 / den0 if den0 > 0 else 0.0
     return {"target": float(np.tanh(2.0 * raw)), "raw": raw, "used": used, "ignored": ignored,
+            "abstained": abstained, "target_zeros_counted": float(np.tanh(2.0 * raw0)),
             "up": sum(1 for v in latest_votes.values() if v > 0.05),
             "down": sum(1 for v in latest_votes.values() if v < -0.05),
             "flat": sum(1 for v in latest_votes.values() if abs(v) <= 0.05)}
@@ -218,7 +254,7 @@ def describe(key: str) -> str:
     except Exception:
         pass
     name, _, tf = key.partition("@")
-    return f"{STRATEGIES.get(name, name)} ({tf or 'M5'})"
+    return f"{STRATEGIES.get(name, TV_STRATEGIES.get(name, name))} ({tf or 'M5'})"
 
 
 # --------------------------------------------------------------------------- why each strategy votes
@@ -311,6 +347,11 @@ def readings(df: pd.DataFrame) -> dict:
     out["supertrend"] = _r(gap, -6, 6, [0, 6], [-6, 0], f"{'UP' if dirn > 0 else 'DOWN'} trail",
                            f"Trend is {'up' if dirn > 0 else 'down'}: price {px:.5g} is {abs(gap):.1f} ATR "
                            f"{'above' if gap >= 0 else 'below'} its ATR trailing stop at {trail:.5g}; it flips if price closes past it.", 1)
+    if _TV["on"]:
+        try:
+            out.update(_tv.readings(df, _r))
+        except Exception:   # war-room text only; never blocks the decision
+            pass
     return out
 
 

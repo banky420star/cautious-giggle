@@ -27,3 +27,7 @@ web/dist/
 .venv.usb/
 data/ticks/
 data/daily/
+
+# stand-alone Mac app build output (mac_app/build.sh)
+mac_app/build/
+mac_app/dist/
